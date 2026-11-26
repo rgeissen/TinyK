@@ -3032,6 +3032,9 @@ static void render_segment(synth_engine_t *synth, int16_t *out_lr, int frames, d
             }
             amp_gain = fminf(amp_gain, 2.0f); /* the plug-in's ceiling: x 4 after squaring */
             amp_gain *= amp_gain;
+            v->live_amp = amp_gain; /* live_mod */
+            v->live_osc2_semi = pmod[PATCH_DST_OSC2_PITCH] * tinyk_tuning.patch_pitch_scale;
+            v->live_noise = fmaxf(0.0f, fminf(1.0f, cfg->noise_level + pmod[PATCH_DST_NOISE]));
 
             /* Portamento Pitch Glide */
             v->current_pitch += (v->target_pitch - v->current_pitch) * cfg->glide_coeff;
@@ -3101,6 +3104,7 @@ static void render_segment(synth_engine_t *synth, int16_t *out_lr, int frames, d
             float ctrl = (cfg->osc1_wave == OSC1_WAVE_SQUARE ? cfg->pw_knob : cfg->extra->osc1_ctrl[0])
                        + cfg->extra->osc1_ctrl[1] * plfo[t_idx][0] + pmod[PATCH_DST_OSC1_CTRL1];
             ctrl = ctrl < 0.0f ? 0.0f : (ctrl > 1.0f ? 1.0f : ctrl);
+            v->live_ctrl = ctrl; /* live_mod */
             switch (cfg->osc1_wave) {
                 /* Control 1 (+ Control 2 x LFO1 + patches -> Ctrl 1) on Saw, Pulse and Triangle, measured on the VST
                  * through the harmonics of a 55 Hz note at five settings each (ctrl below is that sum, 0..1). */
@@ -3204,6 +3208,7 @@ static void render_segment(synth_engine_t *synth, int16_t *out_lr, int frames, d
                      * is not an LFO depth on this wave. */
                     float nk = cfg->extra->osc1_ctrl[0] + pmod[PATCH_DST_OSC1_CTRL1];
                     nk = nk < 0.0f ? 0.0f : (nk > 1.0f ? 1.0f : nk);
+                    v->live_ctrl = nk + (kbd_note - 60.0f) / (12.0f * FLT_KNOB_OCTAVES); /* live_mod: key follow in knob units */
                     float nfn = (2.0f * (float)M_PI * FLT_BASE_HZ / fs)
                               * exp2f(fminf(FLT_KNOB_OCTAVES + 2.0f, nk * FLT_KNOB_OCTAVES + (kbd_note - 60.0f) / 12.0f));
                     float nfc = nfn / sqrtf(1.0f + (nfn / FLT_F_BEND) * (nfn / FLT_F_BEND));
@@ -3315,6 +3320,7 @@ static void render_segment(synth_engine_t *synth, int16_t *out_lr, int frames, d
             /* The knob's corner (already bent, see cutoff_pitch) moved by its modulations, stopping at the
              * knob's own top; then resonance scales it (flt_ratio). See the filter notes above svf_core. */
             float flt_oct = fmaxf(-2.0f, fminf(cfg->cutoff_pitch_max, cutoff_pitch));
+            v->live_flt_oct = flt_oct; /* live_mod */
             float flt_fc = (2.0f * (float)M_PI * FLT_BASE_HZ / fs) * exp2f(flt_oct);
             /* resonance's share grows a little with the coefficient itself (x 1.06 at 0.72, x 1.10 at 0.89) */
             float flt_f = flt_fc * (1.0f + (cfg->flt_ratio - 1.0f) * (1.0f + 0.12f * flt_fc * flt_fc));
@@ -4633,6 +4639,59 @@ static const char MK_UI_HIERARCHY[] =
     "ks\"}],\"knobs\":[\"bank_file\"]},\"bank_list\":{\"name\":\"Banks\",\"label\":\"Select Bank\",\"items_param\":\"bank_list\",\"sele"
     "ct_param\":\"bank_file\",\"navigate_to\":\"root\"}}}";
 
+/* The cutoff knob (0..127) that puts the filter's corner flt_oct octaves above FLT_BASE_HZ: knob_fc inverted by
+ * bisection, so the law is the knob's own (exponential below 70, the measured table above). From 110 up the corner
+ * does not move: a corner at the knob's top reads as the knob while the knob is in that stretch, else as 110. */
+static float live_cutoff_knob(float flt_oct, float knob127, float fs) {
+    const float f0 = 2.0f * (float)M_PI * FLT_BASE_HZ / fs;
+    if (flt_oct <= 0.0f) return 0.0f;
+    if (flt_oct >= log2f(knob_fc(127.0f, fs) / f0) - 1e-5f) return fmaxf(110.0f, knob127);
+    float lo = 0.0f, hi = 127.0f, want = f0 * exp2f(flt_oct);
+    for (int i = 0; i < 24; i++) {
+        float mid = 0.5f * (lo + hi);
+        if (knob_fc(mid, fs) < want) lo = mid; else hi = mid;
+    }
+    return hi;
+}
+
+/* get_param("live_mod"): where the edited layer's newest sounding voice has the controls its own modulation moves,
+ * in the parameters' units, from the fields the voice loop stores (live_*); {} while none sounds.
+ *   cutoff       live_flt_oct (knob, filter EG, LFO2 x Mod Intensity, key track, patches), knob_fc inverted, 0..1
+ *   osc1_ctrl1   live_ctrl x 127 (knob, Control 2 x LFO1, patches; Noise: patches and key follow), not on DWGS
+ *                (on the Square only while it matches the Pulse Width knob, which the Square plays)
+ *   pulse_width  live_ctrl on the Square, 0..1
+ *   osc2_semi    the knob's semitones + the patches' Osc 2 pitch; detune: the same on its 0..1 (48 semitones)
+ *   noise_level  live_noise, 0..1;  level: the knob x sqrt(live_amp) (the amp patches), 0..1 */
+static int format_live_mod(const synth_engine_t *synth, char *buf, int buf_len) {
+    const int is_layer_mode = synth->params[PARAM_VOICE_MODE] > 0.5f, t = edit_timbre(synth);
+    const voice_t *nv = NULL;
+    for (int i = 0; i < NUM_VOICES; i++) {
+        const voice_t *c = &synth->voices[i];
+        if (c->active && (is_layer_mode ? c->is_timbre_2 : 0) == t && (!nv || c->age >= nv->age)) nv = c;
+    }
+    if (!nv) return snprintf(buf, buf_len, "{}");
+    const float *tp = is_layer_mode ? synth->timbre_params[t] : synth->params;
+    const timbre_extra_t *ex = &synth->timbre_extra[is_layer_mode ? t : 0];
+    const float fs = (float)MOVE_SAMPLE_RATE;
+    float cut = live_cutoff_knob(nv->live_flt_oct, clamp01f(tp[PARAM_CUTOFF]) * 127.0f, fs) / 127.0f;
+    int wave = (int)(tp[PARAM_WAVE1] * (float)(OSC1_WAVE_COUNT - 1) + 0.5f);
+    float ctrl = clamp01f(nv->live_ctrl);
+    int semi, cents;
+    osc2_semi_tune(tp[PARAM_DETUNE], &semi, &cents);
+    float osc2 = fmaxf(-24.0f, fminf(24.0f, (float)semi + nv->live_osc2_semi));
+    int n = snprintf(buf, buf_len, "{\"cutoff\":%.4f,\"osc2_semi\":%.3f,\"detune\":%.4f,\"noise_level\":%.4f,\"level\":%.4f",
+                     clamp01f(cut), osc2, clamp01f(tp[PARAM_DETUNE] + nv->live_osc2_semi / 48.0f), nv->live_noise,
+                     clamp01f(ex->level * sqrtf(nv->live_amp)));
+    if (n < 0) return n;
+    /* (the Square plays the Pulse Width knob: Control 1 is reported with it only while the two agree) */
+    if (wave != OSC1_WAVE_DWGS && (wave != OSC1_WAVE_SQUARE || fabsf(tp[PARAM_PULSE_WIDTH] - ex->osc1_ctrl[0]) < 0.5f / 127.0f))
+        n += snprintf(buf + (n < buf_len ? n : buf_len), n < buf_len ? (size_t)(buf_len - n) : 0, ",\"osc1_ctrl1\":%.2f", ctrl * 127.0f);
+    if (wave == OSC1_WAVE_SQUARE)
+        n += snprintf(buf + (n < buf_len ? n : buf_len), n < buf_len ? (size_t)(buf_len - n) : 0, ",\"pulse_width\":%.4f", ctrl);
+    n += snprintf(buf + (n < buf_len ? n : buf_len), n < buf_len ? (size_t)(buf_len - n) : 0, "}");
+    return n;
+}
+
 static int v2_get_param(void *instance, const char *key, char *buf, int buf_len) {
     tinyk_instance_t *inst = (tinyk_instance_t*)instance;
     if (!inst || !key || !buf || buf_len <= 0) return -1;
@@ -4661,6 +4720,12 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
 
     if (strcmp(key, "state") == 0) {
         return build_state_json(synth, inst->json, sizeof inst->json, buf, buf_len);
+    }
+
+    /* Modulation, live: the controls the edited layer's modulation moves, where its newest voice has them now, in
+     * their own units; {} while nothing sounds (format_live_mod) */
+    if (strcmp(key, "live_mod") == 0) {
+        return format_live_mod(synth, buf, buf_len);
     }
 
     if (strcmp(key, "name") == 0) {

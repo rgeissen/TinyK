@@ -203,6 +203,11 @@ typedef struct {
     float flt_kick_phase;   /* ... and where in its ring the filter starts, radians */
     float vel_gain;
     bool kill;
+    /* Modulation, live (get_param("live_mod")), the last rendered sample's: the filter's corner in octaves above
+     * FLT_BASE_HZ as the filter takes it (flt_oct), Osc 1's Control 1 as the wave takes it (0..1; the Noise
+     * oscillator's with its key follow in knob units), the patches' Osc 2 pitch in semitones, the noise level as
+     * the mixer takes it (0..1) and the patches' amp gain (amp_gain, squared) */
+    float live_flt_oct, live_ctrl, live_osc2_semi, live_noise, live_amp;
 } voice_t;
 
 /* Per-timbre settings that come from the patch but have no PARAM_* slot */
